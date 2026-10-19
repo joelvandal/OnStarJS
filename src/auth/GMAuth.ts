@@ -11,7 +11,7 @@ import https from "https";
 import path from "path";
 import jwt from "jsonwebtoken";
 import { chromium, Browser, BrowserContext, Page } from "patchright";
-import { randomInt } from "crypto";
+import { randomInt, createHash } from "crypto";
 import { execSync } from "child_process";
 import * as net from "net";
 
@@ -66,6 +66,38 @@ interface UserInfo {
   RemoteUserId: string;
   country: string;
 }
+// Verrou par compte : une seule connexion navigateur à la fois pour un même compte GM
+// (sinon plusieurs Chrome se disputent le même temp-browser-profile-<hash>).
+const authLocks = new Map<string, Promise<void>>();
+// Dernier échec de connexion par compte, pour ne pas relancer un navigateur
+// pour chaque requête qui attendait le verrou.
+const authLastFailure = new Map<string, { at: number; error: unknown }>();
+// Pause après des "Access Denied" (Akamai) consécutifs, pour arrêter de solliciter GM.
+const AUTH_COOLDOWN_THRESHOLD = 3;
+const AUTH_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+interface AuthCooldownState {
+  consecutiveAccessDenied: number;
+  lastDeniedAt: number;
+  blockedUntil: number | null;
+  lastError: string;
+  credentialFingerprint: string;
+}
+
+function withAuthLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = authLocks.get(key) || Promise.resolve();
+  const run = previous.then(fn, fn);
+  const tail = run.then(
+    () => {},
+    () => {},
+  );
+  authLocks.set(key, tail);
+  tail.then(() => {
+    if (authLocks.get(key) === tail) authLocks.delete(key);
+  });
+  return run;
+}
+
 export class GMAuth {
   private config: GMAuthConfig;
   private MSTokenPath: string;
@@ -1420,6 +1452,122 @@ export class GMAuth {
     }
   }
   async doFullAuthSequence(): Promise<TokenSet> {
+    const lockKey = this.config.username.toLowerCase();
+    const requestedAt = Date.now();
+    return withAuthLock(lockKey, async () => {
+      // Une autre requête a peut-être obtenu un jeton pendant qu'on attendait le verrou
+      const freshTokenSet = this.readTokenSetWrittenAfter(requestedAt);
+      if (freshTokenSet) {
+        console.log(
+          `🔒 [AuthLock] Reusing tokens obtained while waiting for ${this.config.username}`,
+        );
+        return freshTokenSet;
+      }
+      // ... ou a échoué pendant qu'on attendait : on renvoie la même erreur
+      const lastFailure = authLastFailure.get(lockKey);
+      if (lastFailure && lastFailure.at > requestedAt) {
+        console.log(
+          `🔒 [AuthLock] Reusing failure from concurrent attempt for ${this.config.username}`,
+        );
+        throw lastFailure.error;
+      }
+      this.checkAuthCooldown();
+      try {
+        const tokenSet = await this.doFullAuthSequenceUnlocked();
+        authLastFailure.delete(lockKey);
+        this.clearAuthCooldown();
+        return tokenSet;
+      } catch (error: any) {
+        authLastFailure.set(lockKey, { at: Date.now(), error });
+        if (
+          typeof error?.message === "string" &&
+          error.message.includes("Access Denied")
+        ) {
+          this.recordAccessDenied(error.message);
+        }
+        throw error;
+      }
+    });
+  }
+
+  private getAuthCooldownPath(): string {
+    return path.join(path.dirname(this.MSTokenPath), "auth_cooldown.json");
+  }
+
+  // Empreinte des identifiants : de nouveaux identifiants annulent la pause
+  private getCredentialFingerprint(): string {
+    return createHash("sha256")
+      .update(`${this.config.username}:${this.config.password}`)
+      .digest("hex");
+  }
+
+  private readAuthCooldown(): AuthCooldownState | null {
+    try {
+      const state = JSON.parse(
+        fs.readFileSync(this.getAuthCooldownPath(), "utf-8"),
+      ) as AuthCooldownState;
+      if (state.credentialFingerprint !== this.getCredentialFingerprint())
+        return null;
+      return state;
+    } catch {
+      return null;
+    }
+  }
+
+  private checkAuthCooldown(): void {
+    const state = this.readAuthCooldown();
+    if (state?.blockedUntil && state.blockedUntil > Date.now()) {
+      const until = new Date(state.blockedUntil).toISOString();
+      throw new Error(
+        `🚫 Access Denied: GM login paused until ${until} after ${state.consecutiveAccessDenied} consecutive denials. Update the GM credentials or wait for the pause to end.`,
+      );
+    }
+  }
+
+  private recordAccessDenied(message: string): void {
+    const count = (this.readAuthCooldown()?.consecutiveAccessDenied || 0) + 1;
+    const state: AuthCooldownState = {
+      consecutiveAccessDenied: count,
+      lastDeniedAt: Date.now(),
+      blockedUntil:
+        count >= AUTH_COOLDOWN_THRESHOLD ? Date.now() + AUTH_COOLDOWN_MS : null,
+      lastError: message.substring(0, 300),
+      credentialFingerprint: this.getCredentialFingerprint(),
+    };
+    try {
+      fs.writeFileSync(
+        this.getAuthCooldownPath(),
+        JSON.stringify(state, null, 2),
+      );
+      if (state.blockedUntil) {
+        console.warn(
+          `⏸️ [AuthCooldown] ${this.config.username}: ${count} consecutive Access Denied, pausing GM login until ${new Date(state.blockedUntil).toISOString()}`,
+        );
+      }
+    } catch (error) {
+      console.warn("[AuthCooldown] Failed to save cooldown state:", error);
+    }
+  }
+
+  private clearAuthCooldown(): void {
+    try {
+      fs.rmSync(this.getAuthCooldownPath(), { force: true });
+    } catch {}
+  }
+
+  private readTokenSetWrittenAfter(timestampMs: number): TokenSet | null {
+    try {
+      if (fs.statSync(this.MSTokenPath).mtimeMs <= timestampMs) return null;
+      const tokenSet = JSON.parse(
+        fs.readFileSync(this.MSTokenPath, "utf-8"),
+      ) as TokenSet;
+      return tokenSet.access_token ? tokenSet : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async doFullAuthSequenceUnlocked(): Promise<TokenSet> {
     const maxRetries = 4; // Increased from 2 to 4 (5 total attempts)
     let lastError: Error | null = null;
     let useRandomFingerprint = true; // Always use randomized fingerprint for better evasion
