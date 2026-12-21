@@ -70,6 +70,9 @@ class RequestService {
       deviceId: this.config.deviceId,
       totpKey: this.config.onStarTOTP,
       tokenLocation: this.config.tokenLocation ?? "./",
+      maxAuthRetries: this.config.maxAuthRetries,
+      mysqlPool: this.config.mysqlPool,
+      jobId: this.config.jobId,
     };
 
     this.checkRequestStatus = this.config.checkRequestStatus ?? true;
@@ -624,12 +627,9 @@ class RequestService {
       "query getPlanInfo {" +
       `vehicleDetails(vin: "${qVin}") {` +
       "model make year " +
-      "onstarInfo { onStarStatus ownerAccount isShared associatedDate } " +
-      "offers { productCode offerName associatedOfferingCode retailPrice billingCadence productRank discounts { name discountCategory price duration { uom value } } } " +
-      "activePlans { offeringId isTrial orderNumber productId billingCadence startDate endDate } " +
-      "orders { offeringId trial status salesOrderType salesProducts { salesProductType orderNumber salesProductId billingCadence startDate endDate } } " +
       "planExpiryInfo { productCode planName startDate endDate expiryDate orderDate isTrial type billingCadence cancelDate status features { featureCode featureName priorityNumber featureCategoryCode } additionalInfo { radioId } } " +
       "planInfo { productCode billingCadence status startDate endDate expiryDate cancelDate orderDate pricePlan productType isTrial orderItemTags offers { offerName associatedOfferingCode retailPrice billingCadence productRank discounts { name discountCategory price duration { uom value } } } } " +
+      "offers { productCode offerName associatedOfferingCode retailPrice billingCadence productRank discounts { name discountCategory price duration { uom value } } } " +
       "}" +
       "}";
 
@@ -639,7 +639,23 @@ class RequestService {
       .setBody(graphQL)
       .setCheckRequestStatus(false);
 
-    const result = await this.sendRequest(request);
+    let result;
+    try {
+      result = await this.sendRequest(request);
+    } catch (error: any) {
+      // GM renvoie 404 quand aucune info de forfait n'existe pour ce VIN
+      if (/status 404\b/.test(String(error?.message))) {
+        console.warn("getOnstarPlan: 404 de GM, forfait indisponible", {
+          vin: qVin,
+        });
+        return {
+          data: { vehicleDetails: null },
+          planUnavailable: true,
+          message: "Forfait indisponible",
+        } as unknown as import("./types").OnstarPlanResponse;
+      }
+      throw error;
+    }
     const payload: any = result.response?.data;
     if (result.status !== CommandResponseStatus.success) {
       console.error("getOnstarPlan failed", {
@@ -649,22 +665,10 @@ class RequestService {
       throw new Error("getOnstarPlan request did not succeed");
     }
     if (payload && Array.isArray(payload.errors) && payload.errors.length) {
-      // If we have partial data alongside errors, log a warning and return
-      // the partial response instead of throwing. This handles cases where
-      // some GraphQL fields fail (e.g. offers) but plan data is still available.
-      if (payload.data?.vehicleDetails) {
-        console.warn(
-          "getOnstarPlan GraphQL partial errors (returning available data)",
-          {
-            errors: payload.errors,
-          },
-        );
-      } else {
-        console.error("getOnstarPlan GraphQL errors", {
-          errors: payload.errors,
-        });
-        throw new Error("getOnstarPlan GraphQL errors present");
-      }
+      console.error("getOnstarPlan GraphQL errors", {
+        errors: payload.errors,
+      });
+      throw new Error("getOnstarPlan GraphQL errors present");
     }
     return payload as import("./types").OnstarPlanResponse;
   }
@@ -813,6 +817,131 @@ class RequestService {
     return result;
   }
 
+  // ===== Hotspot Commands =====
+  // URLs from vehicleCommands: /veh/cmd/v3/wifi/hotspot/{action}/{vin}
+
+  /**
+   * Get WiFi hotspot information (SSID, password)
+   */
+  async getHotspotInfo(): Promise<Result> {
+    const v3Url = this.getApiUrlForPath(
+      `wifi/hotspot/getInfo/${this.config.vin}`,
+    );
+    return this.sendActionCommandWithFallback(v3Url, "getHotspotInfo");
+  }
+
+  /**
+   * Get WiFi hotspot status (enabled/disabled, connected devices)
+   */
+  async getHotspotStatus(): Promise<Result> {
+    const v3Url = this.getApiUrlForPath(
+      `wifi/hotspot/getStatus/${this.config.vin}`,
+    );
+    return this.sendActionCommandWithFallback(v3Url, "getHotspotStatus");
+  }
+
+  /**
+   * Enable WiFi hotspot
+   */
+  async enableHotspot(): Promise<Result> {
+    const v3Url = this.getApiUrlForPath(
+      `wifi/hotspot/enable/${this.config.vin}`,
+    );
+    return this.sendActionCommandWithFallback(v3Url, "enableHotspot");
+  }
+
+  /**
+   * Disable WiFi hotspot
+   */
+  async disableHotspot(): Promise<Result> {
+    const v3Url = this.getApiUrlForPath(
+      `wifi/hotspot/disable/${this.config.vin}`,
+    );
+    return this.sendActionCommandWithFallback(v3Url, "disableHotspot");
+  }
+
+  /**
+   * Update WiFi hotspot settings (SSID, password)
+   */
+  async setHotspotInfo(options: {
+    ssid?: string;
+    password?: string;
+  }): Promise<Result> {
+    const v3Url = this.getApiUrlForPath(
+      `wifi/hotspot/setInfo/${this.config.vin}`,
+    );
+    const requestBody = {
+      setHotspotInfoRequest: {
+        ...options,
+      },
+    };
+    return this.sendActionCommandWithFallback(
+      v3Url,
+      "setHotspotInfo",
+      requestBody,
+    );
+  }
+
+  // ===== Navigation Commands =====
+  // URLs from vehicleCommands: /veh/nav/v3/{action}/{vin}
+
+  /**
+   * Send a destination to the vehicle's navigation system
+   */
+  async sendNavDestination(options: {
+    latitude: number;
+    longitude: number;
+    address?: string;
+    name?: string;
+  }): Promise<Result> {
+    // Correct URL: /veh/nav/v3/destination/sendNav/{vin}
+    const url = `${onStarAppConfig.serviceUrl}/veh/nav/v3/destination/sendNav/${this.config.vin}`;
+    const requestBody = {
+      navigationRequest: {
+        destination: {
+          latitude: options.latitude,
+          longitude: options.longitude,
+          formattedAddress: options.address || "",
+          name: options.name || "",
+        },
+      },
+    };
+    return this.sendActionCommandWithFallback(
+      url,
+      "sendNavDestination",
+      requestBody,
+    );
+  }
+
+  /**
+   * Send a turn-by-turn route to the vehicle
+   */
+  async sendTBTRoute(options: {
+    waypoints: Array<{ latitude: number; longitude: number; name?: string }>;
+  }): Promise<Result> {
+    // Correct URL: /veh/nav/v3/tbt/sendRoute/{vin}
+    const url = `${onStarAppConfig.serviceUrl}/veh/nav/v3/tbt/sendRoute/${this.config.vin}`;
+    const requestBody = {
+      tbtRouteRequest: {
+        waypoints: options.waypoints.map((wp) => ({
+          latitude: wp.latitude,
+          longitude: wp.longitude,
+          name: wp.name || "",
+        })),
+      },
+    };
+    return this.sendActionCommandWithFallback(url, "sendTBTRoute", requestBody);
+  }
+
+  /**
+   * Initiate vehicle connection
+   */
+  async connect(): Promise<Result> {
+    // URL: /veh/connection/v3/initiate/{vin}
+    const url = `${onStarAppConfig.serviceUrl}/veh/connection/v3/initiate/${this.config.vin}`;
+    return this.sendActionCommandWithFallback(url, "connect");
+  }
+
   private getCommandRequest(command: OnStarApiCommand): Request {
     return new Request(this.getCommandUrl(command));
   }
@@ -924,14 +1053,9 @@ class RequestService {
     if (error instanceof RequestError) {
       const response = error.getResponse();
 
-      // Check HTTP status code directly
-      if (response?.status === 400) {
-        return true;
-      }
-
       const data: any = response?.data;
 
-      // Check for 400 in response body (legacy/GM body formats)
+      // Check for 400 Bad Request
       if (data?.status === 400 || data?.statusCode === 400) {
         return true;
       }
@@ -994,14 +1118,16 @@ class RequestService {
     this.authToken = token;
 
     const authorizedVins: string[] = [];
-    decodedPayload.vehs.forEach((veh: { vin: string }) => {
-      authorizedVins.push(veh.vin);
-    });
-    if (!authorizedVins.includes(this.config.vin)) {
-      throw new Error(
-        `Provided VIN does not appear to be an authorized VIN for this OnStar account. ${this.config.vin} not in ${authorizedVins}`,
-      );
+    if (decodedPayload?.vehs) {
+      decodedPayload.vehs.forEach((veh: { vin: string }) => {
+        authorizedVins.push(veh.vin);
+      });
     }
+    //    if (!authorizedVins.includes(this.config.vin)) {
+    //      throw new Error(
+    //        `Provided VIN does not appear to be an authorized VIN for this OnStar account. ${this.config.vin} not in ${authorizedVins}`,
+    //      );
+    //    }
 
     return this.authToken;
   }
@@ -1190,11 +1316,7 @@ class RequestService {
         if (isAxios) {
           if (error.response) {
             errorObj.message = `Request Failed with status ${error.response.status} - ${error.response.statusText}`;
-            errorObj.setResponse({
-              status: error.response.status,
-              statusText: error.response.statusText,
-              data: error.response.data,
-            });
+            errorObj.setResponse({ data: error.response.data });
             // Attach our logical Request, not axios' raw request, to avoid circular refs
             errorObj.setRequest(request);
           } else if (error.request) {
@@ -1213,11 +1335,11 @@ class RequestService {
               "$$",
               "",
             );
-          errorObj.setResponse({
-            status,
-            statusText,
-            data: resp.data,
-          });
+          // Ensure we pass a data object with status so downstream logic can inspect it
+          const data = resp.data;
+          const normalized =
+            data && typeof data === "object" ? { ...data, status } : { status };
+          errorObj.setResponse({ data: normalized });
           errorObj.setRequest(request);
         } else if (error instanceof Error) {
           errorObj.message = error.message;
@@ -1393,10 +1515,9 @@ class RequestService {
   private isEVAuthError(err: any): boolean {
     // RequestError wrapping axios-like response
     if (err instanceof RequestError) {
-      const resp = err.getResponse();
-      const status = resp?.status;
+      const data: any = err.getResponse()?.data;
+      const status = data?.status ?? data?.statusCode;
       if (status === 401 || status === 403) return true;
-      const data: any = resp?.data;
       const msg = data?.message || data?.error;
       if (typeof msg === "string" && /token|auth|unauthor/i.test(msg))
         return true;

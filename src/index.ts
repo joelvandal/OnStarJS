@@ -149,6 +149,60 @@ class OnStar {
     return this.requestService.refreshEVChargingMetrics(opts);
   }
 
+  // ===== Hotspot Commands =====
+
+  // Get WiFi hotspot information (SSID, password)
+  async getHotspotInfo(): Promise<Result> {
+    return this.requestService.getHotspotInfo();
+  }
+
+  // Get WiFi hotspot status
+  async getHotspotStatus(): Promise<Result> {
+    return this.requestService.getHotspotStatus();
+  }
+
+  // Enable WiFi hotspot
+  async enableHotspot(): Promise<Result> {
+    return this.requestService.enableHotspot();
+  }
+
+  // Disable WiFi hotspot
+  async disableHotspot(): Promise<Result> {
+    return this.requestService.disableHotspot();
+  }
+
+  // Update WiFi hotspot settings
+  async setHotspotInfo(options: {
+    ssid?: string;
+    password?: string;
+  }): Promise<Result> {
+    return this.requestService.setHotspotInfo(options);
+  }
+
+  // ===== Navigation Commands =====
+
+  // Send a destination to the vehicle's navigation system
+  async sendNavDestination(options: {
+    latitude: number;
+    longitude: number;
+    address?: string;
+    name?: string;
+  }): Promise<Result> {
+    return this.requestService.sendNavDestination(options);
+  }
+
+  // Send a turn-by-turn route to the vehicle
+  async sendTBTRoute(options: {
+    waypoints: Array<{ latitude: number; longitude: number; name?: string }>;
+  }): Promise<Result> {
+    return this.requestService.sendTBTRoute(options);
+  }
+
+  // Initiate vehicle connection
+  async connect(): Promise<Result> {
+    return this.requestService.connect();
+  }
+
   setCheckRequestStatus(checkStatus: boolean) {
     this.requestService.setCheckRequestStatus(checkStatus);
   }
@@ -156,3 +210,5 @@ class OnStar {
 
 export default OnStar;
 export * from "./types";
+export { AuthLogger } from "./utils/AuthLogger";
+export * from "./utils/proxyConfig";

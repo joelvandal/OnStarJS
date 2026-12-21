@@ -14,6 +14,57 @@ import { chromium, Browser, BrowserContext, Page } from "patchright";
 import { randomInt, createHash } from "crypto";
 import { execSync } from "child_process";
 import * as net from "net";
+import { AuthLogger } from "../utils/AuthLogger";
+import {
+  getPlaywrightProxySettings,
+  validateProxyConfig,
+} from "../utils/proxyConfig";
+
+// Utility function for MySQL progress updates
+async function updateJobProgress(
+  mysqlPool: any,
+  jobId: number | undefined,
+  progress: number,
+  message: string,
+) {
+  if (!mysqlPool || !jobId) return;
+
+  try {
+    await mysqlPool.execute(
+      "UPDATE command_queue SET progress = ?, progress_message = ?, updated_at = NOW() WHERE id = ?",
+      [progress, message, jobId],
+    );
+    console.log(`[GMAuth] ✓ Job ${jobId} progress: ${progress}% - ${message}`);
+  } catch (error: any) {
+    console.error(`[GMAuth] ✗ Failed to update job progress: ${error.message}`);
+  }
+}
+
+// Utility function to check if job has been cancelled
+async function isJobCancelled(
+  mysqlPool: any,
+  jobId: number | undefined,
+): Promise<boolean> {
+  if (!mysqlPool || !jobId) return false;
+
+  try {
+    const [rows]: any = await mysqlPool.execute(
+      "SELECT status FROM command_queue WHERE id = ?",
+      [jobId],
+    );
+
+    if (rows.length > 0 && rows[0].status === "cancelled") {
+      console.log(`[GMAuth] ⚠️ Job ${jobId} has been cancelled by user`);
+      return true;
+    }
+    return false;
+  } catch (error: any) {
+    console.error(
+      `[GMAuth] ✗ Failed to check job cancellation status: ${error.message}`,
+    );
+    return false;
+  }
+}
 
 // Define an interface for the vehicle structure and the payload containing them
 interface Vehicle {
@@ -31,6 +82,9 @@ interface GMAuthConfig {
   deviceId: string;
   totpKey: string;
   tokenLocation?: string;
+  mysqlPool?: any;
+  jobId?: number;
+  maxAuthRetries?: number;
 }
 
 interface TokenSet {
@@ -121,6 +175,7 @@ export class GMAuth {
   private xvfbDisplay: string | null = null; // Store the DISPLAY value for Xvfb
   private cleanupInProgress: boolean = false; // Flag to prevent concurrent cleanup
   private XvfbCtor: any = null; // Lazy-loaded Xvfb constructor on Linux
+  private authLogger: AuthLogger | null = null; // Logger for authentication events
 
   constructor(config: GMAuthConfig) {
     this.config = config;
@@ -181,6 +236,15 @@ export class GMAuth {
     // Load the current GM API token
     this.loadCurrentGMAPIToken();
   }
+
+  // Helper function to get profile path based on user email
+  private getProfilePath(): string {
+    const emailHash = createHash("md5")
+      .update(this.config.username)
+      .digest("hex");
+    return path.resolve(`./temp-browser-profile-${emailHash}`);
+  }
+
   // Helper function to wait for authorization code
   async waitForAuthCode(timeoutMs = 10000, intervalMs = 500) {
     const startTime = Date.now();
@@ -289,7 +353,7 @@ export class GMAuth {
       this.context = null;
       this.currentPage = null;
 
-      const profilePath = path.resolve("./temp-browser-profile");
+      const profilePath = this.getProfilePath();
       if (fs.existsSync(profilePath)) {
         fs.rmSync(profilePath, { recursive: true, force: true });
         console.log("🗑️ Deleted existing temp browser profile (fresh start)");
@@ -476,16 +540,6 @@ export class GMAuth {
             console.warn("⚠️ xvfb-run not found, but Xvfb binary is available");
           }
 
-          // Proactively clear any stale DISPLAY and kill/clean stale Xvfb artifacts
-          try {
-            if (process.env.DISPLAY) {
-              console.warn(
-                `⚠️ Clearing stale DISPLAY ${process.env.DISPLAY} before Xvfb start`,
-              );
-              delete (process.env as any).DISPLAY;
-            }
-          } catch {}
-
           // Kill any existing Xvfb processes that might be stuck (sweep a safe range)
           try {
             for (let d = 99; d <= 120; d++) {
@@ -536,11 +590,10 @@ export class GMAuth {
               this.xvfb = new this.XvfbCtor({
                 silent: true,
                 displayNum: displayNum,
-                // Proactively avoid reusing existing servers; we perform explicit cleanup of
-                // any stale Xvfb processes and lock/socket files before starting a fresh one.
-                // Setting reuse=false ensures we don't attach to a potentially broken instance.
-                reuse: false,
-                timeout: 20000, // increase timeout to 20 seconds
+                // Reuse an existing Xvfb server on the same display if one is already running
+                // This prevents cascading failures when a previous run didn't exit cleanly.
+                reuse: true,
+                timeout: 10000, // Increased timeout to 10 seconds
                 xvfb_args: [
                   "-screen",
                   "0",
@@ -566,7 +619,7 @@ export class GMAuth {
               // Wait briefly for X socket to appear and accept connections
               const sockPath = `/tmp/.X11-unix/X${displayNum}`;
               const start = Date.now();
-              while (Date.now() - start < 15000) {
+              while (Date.now() - start < 5000) {
                 if (fs.existsSync(sockPath)) {
                   try {
                     await new Promise<void>((resolve, reject) => {
@@ -607,11 +660,6 @@ export class GMAuth {
                 this.xvfb = null;
               }
 
-              // Backoff a bit before retrying next display to avoid tight loops
-              await new Promise((r) =>
-                setTimeout(r, 500 + Math.random() * 1000),
-              );
-
               if (attempt === maxAttempts - 1) {
                 throw displayError;
               }
@@ -624,92 +672,24 @@ export class GMAuth {
             );
           }
         } catch (error) {
-          console.error("❌ Failed to start or connect to Xvfb:", error);
-
-          // Gather and print extensive diagnostics to aid debugging
-          try {
-            console.error("\n🔎 Xvfb diagnostics start");
-            const envDisplay = process.env.DISPLAY || "<unset>";
-            const envPath = process.env.PATH || "<unset>";
-            console.error("ENV DISPLAY:", envDisplay);
-            console.error("ENV PATH:", envPath);
-
-            // Binary presence and versions
-            try {
-              const whichXvfb = execSync("which Xvfb").toString().trim();
-              console.error("which Xvfb:", whichXvfb);
-              try {
-                const xvfbHelp = execSync(
-                  "Xvfb -help 2>&1 | head -n 5",
-                ).toString();
-                console.error("Xvfb -help (first lines):\n" + xvfbHelp);
-              } catch {}
-            } catch {
-              console.error("which Xvfb: not found");
-            }
-            try {
-              const whichXauth = execSync("which xauth").toString().trim();
-              console.error("which xauth:", whichXauth);
-            } catch {}
-            try {
-              const whichXhost = execSync("which xhost").toString().trim();
-              console.error("which xhost:", whichXhost);
-            } catch {}
-
-            // Running processes potentially conflicting
-            try {
-              const psXvfb = execSync(
-                "ps aux | grep Xvfb | grep -v grep | head -n 50",
-              ).toString();
-              console.error("\nps Xvfb (top 50):\n" + (psXvfb || "<none>"));
-            } catch {}
-            try {
-              const psXorg = execSync(
-                "ps aux | grep Xorg | grep -v grep | head -n 50",
-              ).toString();
-              console.error("\nps Xorg (top 50):\n" + (psXorg || "<none>"));
-            } catch {}
-
-            // Locks and sockets
-            try {
-              const lsLocks = execSync(
-                "ls -la /tmp/.X*-lock 2>&1 | head -n 100",
-              ).toString();
-              console.error("\n/tmp/.X*-lock:\n" + (lsLocks || "<none>"));
-            } catch {}
-            try {
-              const lsSockets = execSync(
-                "ls -la /tmp/.X11-unix 2>&1 | head -n 100",
-              ).toString();
-              console.error("\n/tmp/.X11-unix:\n" + (lsSockets || "<none>"));
-            } catch {}
-
-            // Network/socket probe for the configured display if present
-            if (this.xvfbDisplay) {
-              try {
-                const dn = this.xvfbDisplay.replace(":", "");
-                const stat = fs.existsSync(`/tmp/.X11-unix/X${dn}`)
-                  ? fs.statSync(`/tmp/.X11-unix/X${dn}`)
-                  : null;
-                console.error(
-                  `\nSocket /tmp/.X11-unix/X${dn}:`,
-                  stat
-                    ? { size: stat.size, mode: stat.mode, mtime: stat.mtime }
-                    : "<missing>",
-                );
-              } catch {}
-            }
-
-            console.error("🔎 Xvfb diagnostics end\n");
-          } catch (diagErr) {
-            console.error("⚠️ Failed to collect full diagnostics:", diagErr);
-          }
-
-          // Exit the process since we cannot continue without a display
+          console.error("❌ Failed to start Xvfb:", error);
+          console.error("💡 To fix this issue, either:");
+          console.error("   1. Install Xvfb: sudo apt-get install xvfb");
           console.error(
-            "❌ Cannot proceed without a working X display, exiting",
+            "   2. Run with xvfb-run: xvfb-run -a node your-app.js",
           );
-          process.exit(1);
+          console.error(
+            "   3. Set a DISPLAY environment variable if you have a GUI",
+          );
+          console.error(
+            "   4. Try running in a container with proper display setup",
+          );
+          console.error(
+            "   5. Ensure no other Xvfb processes are running: pkill Xvfb",
+          );
+          throw new Error(
+            "Cannot run browser automation on Linux without a display server. Xvfb is required for headful operation - headless mode is not supported.",
+          );
         }
       }
     }
@@ -755,7 +735,7 @@ export class GMAuth {
     }
 
     // Use absolute path for better reliability on Windows
-    const profilePath = path.resolve("./temp-browser-profile");
+    const profilePath = this.getProfilePath();
 
     // Ensure profile directory exists and is clean
     if (fs.existsSync(profilePath)) {
@@ -782,14 +762,22 @@ export class GMAuth {
     );
     console.log("📁 Profile path:", profilePath);
 
+    // Validate and get proxy configuration
+    const proxyValidation = validateProxyConfig();
+    if (!proxyValidation.valid) {
+      throw new Error(`Proxy configuration error: ${proxyValidation.error}`);
+    }
+    const proxySettings = getPlaywrightProxySettings();
+
     try {
       // Ensure DISPLAY is propagated to the browser process on Linux
       const launchEnv = { ...process.env } as Record<string, string>;
       if (isLinux) {
-        // Prefer verified Xvfb display; otherwise use default :99 (may be provided by xvfb-run)
-        if (this.xvfbDisplay) {
+        if (this.xvfbDisplay && launchEnv.DISPLAY !== this.xvfbDisplay) {
           launchEnv.DISPLAY = this.xvfbDisplay;
-        } else if (!launchEnv.DISPLAY) {
+        }
+        if (!launchEnv.DISPLAY) {
+          // As a last resort, try default :99
           launchEnv.DISPLAY = ":99";
         }
       }
@@ -803,6 +791,8 @@ export class GMAuth {
         args: browserArgs,
         timeout: 90000, // Increased to 90 second timeout for browser launch
         env: launchEnv,
+        // Proxy configuration (if enabled)
+        proxy: proxySettings,
         // Add extra stealth options
         locale: "en-US",
         timezoneId: "America/New_York",
@@ -1273,6 +1263,12 @@ export class GMAuth {
       console.log(
         `🌐 Browser initialized with persistent context (${displayMode})`,
       );
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        13,
+        "Navigateur initialisé",
+      );
     } catch (error) {
       console.error("❌ Failed to launch browser context:", error);
       console.error("🔍 Browser arguments used:", browserArgs);
@@ -1568,15 +1564,49 @@ export class GMAuth {
   }
 
   private async doFullAuthSequenceUnlocked(): Promise<TokenSet> {
-    const maxRetries = 4; // Increased from 2 to 4 (5 total attempts)
+    const maxRetries = this.config.maxAuthRetries ?? 0; // Default 0 (1 total attempt)
     let lastError: Error | null = null;
     let useRandomFingerprint = true; // Always use randomized fingerprint for better evasion
+
+    // Initialize auth logger for this authentication session
+    if (!this.authLogger) {
+      this.authLogger = new AuthLogger(this.config.username);
+      try {
+        await this.authLogger.initialize();
+        await this.authLogger.logEvent(
+          "auth-start",
+          "Authentication sequence started",
+          {
+            maxRetries: maxRetries + 1,
+            username: this.config.username,
+          },
+        );
+      } catch (error) {
+        console.error("[GMAuth] Failed to initialize AuthLogger:", error);
+        // Continue without logging if it fails
+        this.authLogger = null;
+      }
+    }
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         if (attempt > 0) {
+          // Check if job has been cancelled before starting delay
+          if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+            console.log(
+              `🚫 Job ${this.config.jobId} cancelled before retry delay`,
+            );
+            throw new Error("Job cancelled by user");
+          }
+
           console.log(
             `🔄 Authentication attempt ${attempt + 1}/${maxRetries + 1} (retry ${attempt})`,
+          );
+          await updateJobProgress(
+            this.config.mysqlPool,
+            this.config.jobId,
+            10,
+            `Nouvelle tentative ${attempt + 1}/${maxRetries + 1}...`,
           );
 
           // More sophisticated backoff with human-like patterns
@@ -1593,8 +1623,37 @@ export class GMAuth {
           console.log(
             `⏳ Will retry authentication in ${delaySeconds} seconds...`,
           );
+          await updateJobProgress(
+            this.config.mysqlPool,
+            this.config.jobId,
+            10,
+            `Attente de ${delaySeconds}s avant nouvelle tentative...`,
+          );
 
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          // Wait with periodic cancellation checks
+          const checkInterval = 1000; // Check every 1 second
+          const startTime = Date.now();
+          while (Date.now() - startTime < delayMs) {
+            // Check if cancelled during delay
+            if (
+              await isJobCancelled(this.config.mysqlPool, this.config.jobId)
+            ) {
+              console.log(
+                `🚫 Job ${this.config.jobId} cancelled during retry delay`,
+              );
+              throw new Error("Job cancelled by user");
+            }
+            // Wait for the smaller of: remaining time or check interval
+            const remainingMs = delayMs - (Date.now() - startTime);
+            await new Promise((resolve) =>
+              setTimeout(resolve, Math.min(remainingMs, checkInterval)),
+            );
+          }
+        }
+
+        // Check if job has been cancelled before continuing
+        if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+          throw new Error("Job cancelled by user");
         }
 
         // Reset any previously captured authorization code
@@ -1630,6 +1689,23 @@ export class GMAuth {
           console.log(`✅ Authentication succeeded on attempt ${attempt + 1}`);
         }
 
+        // Finalize auth logging on success
+        if (this.authLogger) {
+          try {
+            await this.authLogger.logEvent(
+              "auth-success",
+              "Authentication completed successfully",
+              {
+                attempt: attempt + 1,
+                totalAttempts: maxRetries + 1,
+              },
+            );
+            await this.authLogger.finalize(true);
+          } catch (logError) {
+            console.error("[GMAuth] Failed to finalize auth logger:", logError);
+          }
+        }
+
         // Always clean up browser resources after successful authentication
         try {
           await this.internalCleanup();
@@ -1648,6 +1724,34 @@ export class GMAuth {
           error,
         );
 
+        // Log the error in AuthLogger
+        if (this.authLogger) {
+          try {
+            await this.authLogger.logEvent(
+              "auth-attempt-failed",
+              `Attempt ${attempt + 1} failed`,
+              {
+                attempt: attempt + 1,
+                error: lastError.message,
+              },
+            );
+          } catch (logError) {
+            console.error("[GMAuth] Failed to log error:", logError);
+          }
+        }
+
+        // Update progress with error message
+        const errorMsg =
+          lastError.message.length > 100
+            ? lastError.message.substring(0, 100) + "..."
+            : lastError.message;
+        await updateJobProgress(
+          this.config.mysqlPool,
+          this.config.jobId,
+          10,
+          `⚠️ Erreur: ${errorMsg}`,
+        );
+
         // Always clean up browser resources after each attempt
         try {
           await this.closeBrowser();
@@ -1657,12 +1761,25 @@ export class GMAuth {
 
         // If this is not the last attempt, continue to retry
         if (attempt < maxRetries) {
+          // Check if job has been cancelled before scheduling retry
+          if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+            console.log(
+              `🚫 Job ${this.config.jobId} cancelled, stopping retry attempts`,
+            );
+            throw new Error("Job cancelled by user");
+          }
           const isAccessDenied = lastError.message.includes("Access Denied");
           const nextDelaySeconds = isAccessDenied
             ? `${((12000 * Math.pow(2, attempt)) / 1000).toFixed(1)}-${((12000 * Math.pow(2, attempt) * 1.4) / 1000).toFixed(1)}`
             : `${((5000 * Math.pow(2, attempt)) / 1000).toFixed(1)}-${((5000 * Math.pow(2, attempt) * 1.4) / 1000).toFixed(1)}`;
           console.log(
             `⏳ Will retry authentication in ~${nextDelaySeconds} seconds...`,
+          );
+          await updateJobProgress(
+            this.config.mysqlPool,
+            this.config.jobId,
+            10,
+            `Nouvelle tentative dans ~${nextDelaySeconds}s...`,
           );
           continue;
         }
@@ -1671,6 +1788,26 @@ export class GMAuth {
 
     // If we get here, all retries failed
     console.error(`🚫 Authentication failed after ${maxRetries + 1} attempts`);
+
+    // Finalize auth logging on failure
+    if (this.authLogger) {
+      try {
+        await this.authLogger.logEvent(
+          "auth-failure",
+          "Authentication failed after all attempts",
+          {
+            totalAttempts: maxRetries + 1,
+            lastError: lastError?.message,
+          },
+        );
+        await this.authLogger.finalize(false, lastError?.message);
+      } catch (logError) {
+        console.error(
+          "[GMAuth] Failed to finalize auth logger on failure:",
+          logError,
+        );
+      }
+    }
 
     // Clean up on final failure
     try {
@@ -1720,7 +1857,33 @@ export class GMAuth {
     }
 
     const page = this.currentPage;
-    console.log("📄 Current MFA page title:", await page.title());
+    const mfaPageTitle = await page.title();
+    console.log("📄 Current MFA page title:", mfaPageTitle);
+    await updateJobProgress(
+      this.config.mysqlPool,
+      this.config.jobId,
+      20,
+      "Page MFA détectée",
+    );
+
+    // Take screenshot of MFA page
+    if (this.authLogger) {
+      await this.authLogger.capturePageState(
+        page,
+        "mfa-page-loaded",
+        `MFA page: ${mfaPageTitle}`,
+      );
+      await this.authLogger.logEvent("mfa-page-loaded", "MFA page detected", {
+        url: page.url(),
+        title: mfaPageTitle,
+      });
+    }
+
+    // Check if job has been cancelled
+    if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+      await page.close();
+      throw new Error("Job cancelled by user");
+    }
 
     try {
       // Wait for MFA page to load
@@ -1729,11 +1892,23 @@ export class GMAuth {
       console.log(
         "🔍 Scanning for multi-factor authentication (MFA) input elements...",
       );
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        21,
+        "Recherche du champ TOTP...",
+      );
       // Look for MFA elements
       await page.waitForSelector(
         'input[name="otpCode"], input[name="emailMfa"], input[name="strongAuthenticationPhoneNumber"]',
         { timeout: 60000 },
       );
+
+      // Check if job has been cancelled
+      if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+        await page.close();
+        throw new Error("Job cancelled by user");
+      }
 
       console.log(
         "✅ MFA elements found - analyzing authentication method type",
@@ -1792,6 +1967,12 @@ export class GMAuth {
       });
 
       console.log("📱 Entering TOTP authentication code:", otp); // Fill in the OTP code
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        22,
+        "Saisie du code TOTP...",
+      );
       const otpField = await page
         .locator(
           'input[name="otpCode"], [aria-label*="One-Time Passcode"i], [aria-label*="OTP"i]',
@@ -1802,6 +1983,28 @@ export class GMAuth {
       await page.waitForTimeout(500 + Math.random() * 500); // Pause before clicking
 
       console.log("✅ TOTP code entered - preparing to submit MFA form");
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        23,
+        "Code TOTP saisi, envoi...",
+      );
+
+      // Take screenshot before submitting MFA
+      if (this.authLogger) {
+        await this.authLogger.capturePageState(
+          page,
+          "before-mfa-submit",
+          "TOTP code entered, before submit",
+        );
+        await this.authLogger.logEvent(
+          "mfa-code-entered",
+          "TOTP code entered",
+          {
+            mfaType: "TOTP",
+          },
+        );
+      }
 
       // Enable CDP Network domain for low-level network monitoring
       const client = await page.context().newCDPSession(page);
@@ -1927,13 +2130,76 @@ export class GMAuth {
 
       if (this.capturedAuthCode) {
         console.log("Successfully captured authorization code");
+        // Update job progress
+        await updateJobProgress(
+          this.config.mysqlPool,
+          this.config.jobId,
+          25,
+          "Code d'autorisation capturé",
+        );
+
+        // Take screenshot after successful MFA
+        if (this.authLogger) {
+          await this.authLogger.capturePageState(
+            page,
+            "after-mfa-success",
+            "MFA completed successfully",
+          );
+          await this.authLogger.logEvent(
+            "mfa-success",
+            "MFA completed successfully",
+            {
+              authCodeCaptured: true,
+            },
+          );
+        }
       } else {
         console.log(
           "Failed to capture authorization code from browser redirect",
         );
+
+        // Take screenshot on MFA failure
+        if (this.authLogger) {
+          await this.authLogger.capturePageState(
+            page,
+            "after-mfa-failed",
+            "MFA failed to capture auth code",
+          );
+          await this.authLogger.logEvent(
+            "mfa-failed",
+            "Failed to capture authorization code",
+            {
+              authCodeCaptured: false,
+            },
+          );
+        }
       }
     } catch (error) {
       console.error("Error in handleMFA:", error);
+
+      // Take screenshot on MFA error
+      if (this.authLogger && this.currentPage) {
+        try {
+          await this.authLogger.capturePageState(
+            this.currentPage,
+            "error-mfa",
+            "Error during MFA handling",
+          );
+          await this.authLogger.logEvent(
+            "mfa-error",
+            "Error during MFA handling",
+            {
+              error: String(error),
+            },
+          );
+        } catch (logError) {
+          console.error(
+            "[GMAuth] Failed to log MFA error screenshot:",
+            logError,
+          );
+        }
+      }
+
       throw error;
     }
   }
@@ -2165,6 +2431,12 @@ export class GMAuth {
     useRandomFingerprint: boolean = false,
   ): Promise<void> {
     console.log("🌐 Launching browser automation for Microsoft authentication");
+    await updateJobProgress(
+      this.config.mysqlPool,
+      this.config.jobId,
+      11,
+      "Lancement du navigateur...",
+    );
 
     // Initialize browser if not already done
     await this.initBrowser(useRandomFingerprint);
@@ -2178,6 +2450,12 @@ export class GMAuth {
     try {
       // Navigate to the authorization URL
       console.log("Navigating to auth URL...");
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        12,
+        "Navigation vers la page GM...",
+      );
       let attempts = 0;
       const maxAttempts = 3;
       let navigationSuccessful = false;
@@ -2204,7 +2482,33 @@ export class GMAuth {
         "📄 Authentication page loaded successfully. URL:",
         page.url(),
       );
-      console.log("📄 Current page title:", await page.title());
+      const pageTitle = await page.title();
+      console.log("📄 Current page title:", pageTitle);
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        14,
+        `Page chargée: ${pageTitle}`,
+      );
+
+      // Take screenshot of initial auth page
+      if (this.authLogger) {
+        await this.authLogger.capturePageState(
+          page,
+          "auth-page-loaded",
+          `Initial auth page: ${pageTitle}`,
+        );
+        await this.authLogger.logEvent("page-loaded", "Auth page loaded", {
+          url: page.url(),
+          title: pageTitle,
+        });
+      }
+
+      // Check if job has been cancelled
+      if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+        await page.close();
+        throw new Error("Job cancelled by user");
+      }
 
       // Simulate human browsing behavior - scroll and mouse movement
       await page.waitForTimeout(1000 + Math.random() * 2000);
@@ -2256,6 +2560,12 @@ export class GMAuth {
       }
 
       console.log("🔍 Locating Microsoft email input field on login page...");
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        16,
+        "Recherche du champ email...",
+      );
 
       // Find and fill email field
       const emailField = page
@@ -2263,9 +2573,46 @@ export class GMAuth {
           'input[type="email"], input[name="logonIdentifier"], input#logonIdentifier, [aria-label*="Email"i], [placeholder*="Email"i]',
         )
         .first();
-      await emailField.waitFor({ timeout: 60000 });
+
+      try {
+        await emailField.waitFor({ state: "visible", timeout: 60000 });
+      } catch (error: any) {
+        const errorMsg = `Le champ email n'est pas visible`;
+        await updateJobProgress(
+          this.config.mysqlPool,
+          this.config.jobId,
+          16,
+          `⚠️ ${errorMsg}`,
+        );
+        throw new Error(errorMsg);
+      }
+
+      // Check if job has been cancelled
+      if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+        await page.close();
+        throw new Error("Job cancelled by user");
+      }
 
       console.log("✅ Email field found - clicking and entering email address");
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        17,
+        "Saisie de l'email...",
+      );
+
+      // Take screenshot before entering email
+      if (this.authLogger) {
+        await this.authLogger.capturePageState(
+          page,
+          "before-email-entry",
+          "Email field located, before entry",
+        );
+        await this.authLogger.logEvent(
+          "email-field-found",
+          "Email field located",
+        );
+      }
 
       // Simulate realistic human behavior - pause to "read" the page
       await page.waitForTimeout(2000 + Math.random() * 3000);
@@ -2302,6 +2649,12 @@ export class GMAuth {
       console.log(
         "🔍 Searching for Continue button to proceed to password page...",
       );
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        17.5,
+        "Recherche du bouton Continuer...",
+      );
       await page.waitForTimeout(800 + Math.random() * 1200); // Human hesitation before proceeding
 
       // Click continue button with realistic mouse movement
@@ -2310,11 +2663,48 @@ export class GMAuth {
           'button#continue[data-dtm="sign in"][aria-label="Continue"], button:has-text("Continue")[data-dtm="sign in"], [role="button"][aria-label*="Continue"i]',
         )
         .first();
-      await continueButton.waitFor({ timeout: 60000 });
+
+      try {
+        await continueButton.waitFor({ state: "visible", timeout: 60000 });
+      } catch (error: any) {
+        const errorMsg = `Le bouton Continuer n'est pas visible`;
+        await updateJobProgress(
+          this.config.mysqlPool,
+          this.config.jobId,
+          17.5,
+          `⚠️ ${errorMsg}`,
+        );
+        throw new Error(errorMsg);
+      }
+
+      // Check if job has been cancelled
+      if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+        await page.close();
+        throw new Error("Job cancelled by user");
+      }
 
       console.log(
         "✅ Continue button found - clicking to proceed to password entry",
       );
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        18,
+        "Clic sur Continuer...",
+      );
+
+      // Take screenshot before clicking continue
+      if (this.authLogger) {
+        await this.authLogger.capturePageState(
+          page,
+          "after-email-entry",
+          "Email entered, before clicking continue",
+        );
+        await this.authLogger.logEvent(
+          "email-entered",
+          "Email entered successfully",
+        );
+      }
 
       // Hover before clicking (human-like behavior)
       await continueButton.hover();
@@ -2336,18 +2726,100 @@ export class GMAuth {
       console.log(
         "🔍 Looking for password input field on authentication page...",
       );
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        18.5,
+        "Recherche du champ mot de passe...",
+      );
 
       // Wait for password page and fill password
       await page.waitForLoadState("networkidle", { timeout: 60000 });
+
+      // Take screenshot of password page
+      if (this.authLogger) {
+        const passwordPageTitle = await page.title();
+        await this.authLogger.capturePageState(
+          page,
+          "password-page-loaded",
+          `Password page: ${passwordPageTitle}`,
+        );
+        await this.authLogger.logEvent(
+          "password-page-loaded",
+          "Password page loaded",
+          {
+            url: page.url(),
+            title: passwordPageTitle,
+          },
+        );
+      }
 
       const passwordField = page
         .locator(
           'input[type="password"], input[name="password"], [aria-label*="Password"i], [placeholder*="Password"i]',
         )
         .first();
-      await passwordField.waitFor({ timeout: 60000 });
+
+      try {
+        await passwordField.waitFor({ state: "visible", timeout: 10000 });
+      } catch (error: any) {
+        // Password field exists but not visible - try to make it visible by removing hideBox class
+        console.log(
+          "⚠️ Password field not visible, attempting to reveal it...",
+        );
+        try {
+          await page.evaluate(() => {
+            const pwField = document.querySelector(
+              'input[type="password"]',
+            ) as HTMLElement;
+            if (pwField && pwField.classList.contains("hideBox")) {
+              pwField.classList.remove("hideBox");
+              pwField.style.display = "";
+              pwField.style.visibility = "visible";
+              pwField.style.opacity = "1";
+            }
+          });
+          await page.waitForTimeout(1000);
+          // Try waiting for visibility again
+          await passwordField.waitFor({ state: "visible", timeout: 5000 });
+        } catch (revealError: any) {
+          const errorMsg = `Le champ mot de passe n'est pas visible (tentative de révélation échouée)`;
+          await updateJobProgress(
+            this.config.mysqlPool,
+            this.config.jobId,
+            18.5,
+            `⚠️ ${errorMsg}`,
+          );
+          throw new Error(errorMsg);
+        }
+      }
+
+      // Check if job has been cancelled
+      if (await isJobCancelled(this.config.mysqlPool, this.config.jobId)) {
+        await page.close();
+        throw new Error("Job cancelled by user");
+      }
 
       console.log("✅ Password field found - clicking and entering password");
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        19,
+        "Saisie du mot de passe...",
+      );
+
+      // Take screenshot before entering password
+      if (this.authLogger) {
+        await this.authLogger.capturePageState(
+          page,
+          "before-password-entry",
+          "Password field located",
+        );
+        await this.authLogger.logEvent(
+          "password-field-found",
+          "Password field located",
+        );
+      }
 
       // Simulate human behavior - pause to see the new page
       await page.waitForTimeout(1500 + Math.random() * 2500);
@@ -2385,11 +2857,36 @@ export class GMAuth {
       console.log(
         "🔍 Locating Sign In button and preparing network monitoring for authentication redirect...",
       );
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        18,
+        "Envoi des identifiants...",
+      );
       await page.waitForTimeout(500 + Math.random() * 500); // Pause before clicking
+
+      // Take screenshot before clicking sign in
+      if (this.authLogger) {
+        await this.authLogger.capturePageState(
+          page,
+          "before-signin-click",
+          "Password entered, before sign in",
+        );
+        await this.authLogger.logEvent(
+          "password-entered",
+          "Password entered successfully",
+        );
+      }
 
       // Enable CDP Network domain for low-level network monitoring
       const client = await page.context().newCDPSession(page);
       await client.send("Network.enable");
+
+      // Setup network monitoring with AuthLogger if available
+      if (this.authLogger) {
+        await this.authLogger.setupNetworkMonitoring(page);
+        await this.authLogger.logCookies(page, "before-signin");
+      }
 
       // Flag to track if access is denied
       let accessDenied = false;
@@ -2696,13 +3193,7 @@ export class GMAuth {
       postSubmitTitle = await page.title();
 
       // Check if we're still on the sign-in page (credential submission failed)
-      // BUT FIRST: Check if we already captured the auth code via CDP - if so, auth succeeded!
-      if (this.capturedAuthCode) {
-        console.log(
-          `✅ Auth code already captured via CDP, authentication succeeded despite page title showing "${postSubmitTitle}"`,
-        );
-        // Skip the retry logic - we already have what we need
-      } else if (postSubmitTitle.toLowerCase().includes("sign in")) {
+      if (postSubmitTitle.toLowerCase().includes("sign in")) {
         console.log(
           `⚠️ Still on sign-in page after credential submission: "${postSubmitTitle}". This suggests credentials weren't accepted properly.`,
         );
@@ -2910,9 +3401,50 @@ export class GMAuth {
         "✅ Credentials submitted successfully (or redirect captured). Current URL:",
         page.url(),
       );
-      console.log("📄 Final page title:", await page.title());
+      const finalTitle = await page.title();
+      console.log("📄 Final page title:", finalTitle);
+
+      // Take final screenshot after credentials submitted
+      if (this.authLogger) {
+        await this.authLogger.capturePageState(
+          page,
+          "after-signin-submitted",
+          `After signin: ${finalTitle}`,
+        );
+        await this.authLogger.logEvent(
+          "signin-submitted",
+          "Sign in submitted",
+          {
+            url: page.url(),
+            title: finalTitle,
+            authCodeCaptured: !!this.capturedAuthCode,
+          },
+        );
+        await this.authLogger.logCookies(page, "after-signin");
+      }
     } catch (error) {
       console.error("Error in submitCredentials:", error);
+
+      // Take screenshot on error
+      if (this.authLogger && this.currentPage) {
+        try {
+          await this.authLogger.capturePageState(
+            this.currentPage,
+            "error-submit-credentials",
+            "Error during credential submission",
+          );
+          await this.authLogger.logEvent(
+            "submit-credentials-error",
+            "Error during credential submission",
+            {
+              error: String(error),
+            },
+          );
+        } catch (logError) {
+          console.error("[GMAuth] Failed to log error screenshot:", logError);
+        }
+      }
+
       throw error;
     }
   }
@@ -3016,15 +3548,15 @@ export class GMAuth {
         console.log(
           "Returned GM API token was missing vehicle information. Deleting existing tokens for reauth.",
         );
-        if (fs.existsSync(this.MSTokenPath)) {
-          fs.renameSync(this.MSTokenPath, `${this.MSTokenPath}.old`);
-        }
-        if (fs.existsSync(this.GMTokenPath)) {
-          fs.renameSync(this.GMTokenPath, `${this.GMTokenPath}.old`);
-        }
+        //        if (fs.existsSync(this.MSTokenPath)) {
+        //          fs.renameSync(this.MSTokenPath, `${this.MSTokenPath}.old`);
+        //        }
+        //        if (fs.existsSync(this.GMTokenPath)) {
+        //          fs.renameSync(this.GMTokenPath, `${this.GMTokenPath}.old`);
+        //       }
         // Clear current token in memory and recursively call authenticate()
-        this.currentGMAPIToken = null;
-        return await this.authenticate();
+        //        this.currentGMAPIToken = null;
+        //        return await this.authenticate();
       }
 
       const expires_at =
@@ -3399,6 +3931,14 @@ export class GMAuth {
           );
         }
       }
+
+      // Update job progress
+      await updateJobProgress(
+        this.config.mysqlPool,
+        this.config.jobId,
+        15,
+        "Configuration GM Auth terminée",
+      );
     } catch (error) {
       console.warn(
         "OpenID discovery failed, using fallback configuration",
@@ -3676,12 +4216,7 @@ interface AuthConfig {
 }
 
 export async function getGMAPIJWT(config: AuthConfig) {
-  if (
-    !config.username ||
-    !config.password ||
-    !config.deviceId ||
-    !config.totpKey
-  ) {
+  if (!config.username || !config.password) {
     throw new Error("Missing required configuration parameters");
   }
 

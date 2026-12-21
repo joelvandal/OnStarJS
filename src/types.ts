@@ -31,6 +31,11 @@ export interface OnStarConfig {
   jitterMs?: number; // default 250
   max429DelayMs?: number; // default 30000
   retryOn429ForPost?: boolean; // default false; only GET retried by default
+  // Authentication retry configuration
+  maxAuthRetries?: number; // default 0 (1 total attempt); max number of retries on auth failure
+  // MySQL pool and job ID for progress updates
+  mysqlPool?: any; // mysql2 Pool
+  jobId?: number;
 }
 export interface GMAuthConfig {
   deviceId: string;
@@ -38,6 +43,11 @@ export interface GMAuthConfig {
   password: string;
   totpKey: string;
   tokenLocation?: string;
+  // Authentication retry configuration
+  maxAuthRetries?: number; // default 0 (1 total attempt); max number of retries on auth failure
+  // MySQL pool and job ID for progress updates
+  mysqlPool?: any;
+  jobId?: number;
 }
 
 export interface OAuthToken {
