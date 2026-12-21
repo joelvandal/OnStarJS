@@ -1,5 +1,7 @@
 {
   "serviceUrl": "https://na-mobile-api.gm.com",
   "userAgent": "myChevrolet/8006 CFNetwork/3826.600.41 Darwin/24.6.0",
-  "appVersion": "myOwner-chevrolet-android-7.18.0-0"
+  "appVersion": "myOwner-chevrolet-android-7.18.0-0",
+  "garageAppVersion": "8.23.0",
+  "garageAppVersionHeader": "myOwner-chevrolet-android-8.23.0-0"
 }
